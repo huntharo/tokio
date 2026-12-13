@@ -496,6 +496,19 @@ cfg_time! {
             }
         }
 
+        // A pending traditional timer can move later without obtaining
+        // a replacement runtime handle or touching the timer wheel.
+        pub(crate) fn try_extend(self: Pin<&mut Self>, deadline: u64) -> bool {
+            // Safety: project the pinned timer without moving its entry.
+            match unsafe { self.get_unchecked_mut() } {
+                Timer::Traditional(entry) => unsafe {
+                    Pin::new_unchecked(entry).try_extend(deadline)
+                },
+                #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
+                Timer::Alternative(_) => false,
+            }
+        }
+
         #[cfg_attr(not(all(tokio_unstable, feature = "rt-multi-thread")), allow(unused_variables))]
         pub(crate) fn reset(self: Pin<&mut Self>, handle: scheduler::Handle, deadline: u64) {
             // Safety: we never move the inner entries.
@@ -503,7 +516,7 @@ cfg_time! {
             match this {
                 // Safety: we never move the inner entries.
                 Timer::Traditional(entry) => unsafe {
-                    Pin::new_unchecked(entry).reset(deadline)
+                    Pin::new_unchecked(entry).reregister(deadline)
                 }
                 // Safety: we never move the inner entries.
                 #[cfg(all(tokio_unstable, feature = "rt-multi-thread"))]
