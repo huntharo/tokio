@@ -151,7 +151,9 @@ fn reset_future() {
                 .as_mut()
                 .poll_elapsed(&mut Context::from_waker(futures::task::noop_waker_ref()));
 
-            entry.as_mut().reset(start + 2000);
+            if !entry.as_mut().try_extend(start + 2000) {
+                entry.as_mut().reregister(start + 2000);
+            }
 
             // shouldn't complete before 2s
             block_on(std::future::poll_fn(|cx| entry.as_mut().poll_elapsed(cx))).unwrap();

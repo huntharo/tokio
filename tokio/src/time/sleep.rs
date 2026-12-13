@@ -366,7 +366,11 @@ impl Sleep {
         }
 
         match this.timer.as_mut().as_pin_mut() {
-            Some(timer) => timer.reset(handle.clone(), deadline),
+            Some(mut timer) => {
+                if !timer.as_mut().try_extend(deadline) {
+                    timer.reset(handle.clone(), deadline);
+                }
+            }
             None => {
                 let timer = Timer::new(handle.clone(), deadline);
                 this.timer.set(Some(timer));
