@@ -1,9 +1,10 @@
+use std::sync::Barrier;
 use std::time::{Duration, Instant};
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use tokio::{
     runtime::Runtime,
-    time::{sleep, timeout},
+    time::{self, sleep, timeout},
 };
 
 // a very quick async task, but might timeout
@@ -98,12 +99,52 @@ async fn spawn_sleep_job(iters: usize, procs: usize) {
     }
 }
 
+fn reset_pending_sleep(c: &mut Criterion) {
+    // Share the runtime, but give each thread its own idle timeout.
+    let runtime = build_run_time(1);
+    let mut group = c.benchmark_group("reset_pending_sleep");
+    for threads in [1, 8] {
+        group.throughput(Throughput::Elements(threads as u64));
+        group.bench_function(threads.to_string(), |b| {
+            b.iter_custom(|iters| {
+                let barrier = Barrier::new(threads + 1);
+                std::thread::scope(|scope| {
+                    for _ in 0..threads {
+                        scope.spawn(|| {
+                            let _guard = runtime.enter();
+                            let idle = Duration::from_secs(60);
+                            let timer = sleep(idle);
+                            tokio::pin!(timer);
+                            // The first reset registers the timer.
+                            timer.as_mut().reset(time::Instant::now() + idle);
+                            barrier.wait();
+                            barrier.wait();
+                            for _ in 0..iters {
+                                timer.as_mut().reset(time::Instant::now() + idle);
+                            }
+                            barrier.wait();
+                        });
+                    }
+
+                    // Wait for registration, then signal start and wait for completion.
+                    barrier.wait();
+                    let start = Instant::now();
+                    barrier.wait();
+                    barrier.wait();
+                    start.elapsed()
+                })
+            });
+        });
+    }
+}
+
 criterion_group!(
     timeout_benchmark,
     single_thread_scheduler_timeout,
     multi_thread_scheduler_timeout,
     single_thread_scheduler_sleep,
-    multi_thread_scheduler_sleep
+    multi_thread_scheduler_sleep,
+    reset_pending_sleep
 );
 
 criterion_main!(timeout_benchmark);

@@ -516,11 +516,11 @@ impl TimerEntry {
         unsafe { self.driver().clear_entry(NonNull::from(&self.inner)) };
     }
 
-    pub(crate) fn reset(self: Pin<&mut Self>, deadline: u64) {
-        if self.inner.extend_expiration(deadline).is_ok() {
-            return;
-        }
+    pub(crate) fn try_extend(self: Pin<&mut Self>, deadline: u64) -> bool {
+        self.inner.extend_expiration(deadline).is_ok()
+    }
 
+    pub(crate) fn reregister(self: Pin<&mut Self>, deadline: u64) {
         unsafe {
             self.driver()
                 .reregister(&self.driver, deadline, (&self.inner).into());
