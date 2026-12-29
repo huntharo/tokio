@@ -433,6 +433,12 @@ pub use scheduler::multi_thread::worker::custom::{
     NextTask, Runnable, ScheduleKind, ScheduleSource, Scheduler, WorkerSet, WorkerState,
 };
 
+#[cfg(feature = "rt-custom-scheduler")]
+mod unslow;
+#[cfg(feature = "rt-custom-scheduler")]
+#[cfg_attr(docsrs, doc(cfg(feature = "rt-custom-scheduler")))]
+pub use unslow::{Unslow, UnslowMetrics};
+
 cfg_io_driver_impl! {
     pub(crate) mod io;
 }
