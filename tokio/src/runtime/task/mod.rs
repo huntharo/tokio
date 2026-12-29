@@ -432,7 +432,7 @@ impl<S: 'static> Task<S> {
     /// currently spawned tasks.
     ///
     /// [task ID]: crate::task::Id
-    #[cfg(tokio_unstable)]
+    #[cfg(any(tokio_unstable, feature = "rt-custom-scheduler"))]
     pub(crate) fn id(&self) -> crate::task::Id {
         // Safety: The header pointer is valid.
         unsafe { Header::get_id(self.raw.header_ptr()) }
@@ -483,7 +483,30 @@ impl<S: 'static> Notified<S> {
         self.0.header()
     }
 
-    #[cfg(tokio_unstable)]
+    #[cfg(feature = "rt-custom-scheduler")]
+    pub(crate) fn will_wake(&self, other: &std::task::Waker) -> bool
+    where
+        S: Schedule,
+    {
+        other.will_wake(&waker::waker_ref::<S>(&self.0.header_ptr()))
+    }
+
+    #[cfg(feature = "rt-custom-scheduler")]
+    pub(crate) fn last_worker(&self) -> &crate::loom::sync::atomic::AtomicUsize {
+        &self.0.raw.trailer().last_worker
+    }
+
+    #[cfg(feature = "rt-custom-scheduler")]
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.header().state.load().is_cancelled()
+    }
+
+    #[cfg(feature = "rt-custom-scheduler")]
+    pub(crate) fn into_task(self) -> Task<S> {
+        self.0
+    }
+
+    #[cfg(any(tokio_unstable, feature = "rt-custom-scheduler"))]
     #[allow(dead_code)]
     pub(crate) fn task_id(&self) -> crate::task::Id {
         self.0.id()

@@ -1151,7 +1151,10 @@ impl Builder {
         match &self.kind {
             Kind::CurrentThread => self.build_current_thread_runtime(),
             #[cfg(feature = "rt-multi-thread")]
-            Kind::MultiThread => self.build_threaded_runtime(),
+            Kind::MultiThread => self.build_threaded_runtime(
+                #[cfg(feature = "rt-custom-scheduler")]
+                None,
+            ),
         }
     }
 
@@ -2181,18 +2184,64 @@ cfg_schedule_latency! {
 
 cfg_rt_multi_thread! {
     impl Builder {
-        fn build_threaded_runtime(&mut self) -> io::Result<Runtime> {
+        /// Builds a multi-thread runtime with its own persistent [scheduler](crate::runtime::Scheduler).
+        ///
+        /// The factory receives the resolved number of workers once per build. All
+        /// native spawns onto this runtime, including those from dependencies, use
+        /// this scheduler. The root future passed to `block_on`, local tasks and
+        /// blocking jobs keep their usual executors. A later [build](Self::build)
+        /// uses the standard scheduler.
+        ///
+        /// I/O and timers run on one additional thread when either is enabled.
+        /// This does not reduce the configured blocking capacity. Worker-local
+        /// timers and current-thread builders return [`InvalidInput`](io::ErrorKind::InvalidInput).
+        /// Stock queue tuning does not apply. Task dumps may omit queued tasks.
+        #[cfg(feature = "rt-custom-scheduler")]
+        #[cfg_attr(docsrs, doc(cfg(feature = "rt-custom-scheduler")))]
+        pub fn build_with_scheduler<S: crate::runtime::Scheduler>(
+            &mut self,
+            make: impl FnOnce(usize) -> S,
+        ) -> io::Result<Runtime> {
+            if !matches!(self.kind, Kind::MultiThread)
+                || self.timer_flavor != crate::runtime::TimerFlavor::Traditional
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "custom schedulers require a multi-thread runtime with traditional timers",
+                ));
+            }
+            let size = self.worker_threads.unwrap_or_else(crate::loom::sys::num_cpus);
+            self.build_threaded_runtime(Some((size, std::sync::Arc::new(make(size)))))
+        }
+
+        fn build_threaded_runtime(
+            &mut self,
+            #[cfg(feature = "rt-custom-scheduler")]
+            custom: Option<(usize, std::sync::Arc<dyn crate::runtime::Scheduler>)>,
+        ) -> io::Result<Runtime> {
             use crate::loom::sys::num_cpus;
             use crate::runtime::{Config, runtime::Scheduler};
             use crate::runtime::scheduler::{self, MultiThread};
 
+            #[cfg(feature = "rt-custom-scheduler")]
+            let (worker_threads, custom) = match custom {
+                Some((size, scheduler)) => (size, Some(scheduler)),
+                None => (self.worker_threads.unwrap_or_else(num_cpus), None),
+            };
+            #[cfg(not(feature = "rt-custom-scheduler"))]
             let worker_threads = self.worker_threads.unwrap_or_else(num_cpus);
+
+            let scheduler_threads = worker_threads;
+            #[cfg(feature = "rt-custom-scheduler")]
+            let dedicated = custom.is_some() && (self.enable_io || self.enable_time);
+            #[cfg(feature = "rt-custom-scheduler")]
+            let scheduler_threads = scheduler_threads + usize::from(dedicated);
 
             let (driver, driver_handle) = driver::Driver::new(self.get_cfg())?;
 
             // Create the blocking pool
             let blocking_pool =
-                blocking::create_blocking_pool(self, self.max_blocking_threads + worker_threads, worker_threads);
+                blocking::create_blocking_pool(self, self.max_blocking_threads + scheduler_threads, scheduler_threads);
             let blocking_spawner = blocking_pool.spawner().clone();
 
             // Generate a rng seed for this runtime.
@@ -2201,6 +2250,10 @@ cfg_rt_multi_thread! {
 
             let (scheduler, handle, launch) = MultiThread::new(
                 worker_threads,
+                #[cfg(feature = "rt-custom-scheduler")]
+                custom,
+                #[cfg(feature = "rt-custom-scheduler")]
+                dedicated,
                 driver,
                 driver_handle,
                 blocking_spawner,

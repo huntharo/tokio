@@ -36,8 +36,16 @@ impl Defer {
     }
 
     pub(crate) fn wake(&self) {
-        while let Some(waker) = self.deferred.borrow_mut().pop() {
-            waker.wake();
+        self.wake_with(Waker::wake);
+    }
+
+    pub(super) fn wake_with(&self, mut wake: impl FnMut(Waker)) {
+        loop {
+            // A wake can reenter the scheduler. Release the borrow first.
+            let Some(waker) = self.deferred.borrow_mut().pop() else {
+                return;
+            };
+            wake(waker);
         }
     }
 

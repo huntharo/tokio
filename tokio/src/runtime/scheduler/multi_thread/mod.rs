@@ -20,7 +20,7 @@ pub(crate) use park::{Parker, Unparker};
 
 pub(crate) mod queue;
 
-mod worker;
+pub(crate) mod worker;
 pub(crate) use worker::{Context, Launch, Shared};
 
 cfg_taskdump! {
@@ -55,6 +55,10 @@ impl MultiThread {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         size: usize,
+        #[cfg(feature = "rt-custom-scheduler")] custom: Option<
+            std::sync::Arc<dyn crate::runtime::Scheduler>,
+        >,
+        #[cfg(feature = "rt-custom-scheduler")] dedicated: bool,
         driver: Driver,
         driver_handle: driver::Handle,
         blocking_spawner: blocking::Spawner,
@@ -66,6 +70,10 @@ impl MultiThread {
         let parker = Parker::new(driver);
         let (handle, launch) = worker::create(
             size,
+            #[cfg(feature = "rt-custom-scheduler")]
+            custom,
+            #[cfg(feature = "rt-custom-scheduler")]
+            dedicated,
             parker,
             driver_handle,
             blocking_spawner,

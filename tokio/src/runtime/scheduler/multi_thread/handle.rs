@@ -110,7 +110,12 @@ impl task::Schedule for Arc<Handle> {
     }
 
     fn schedule(&self, task: Notified<Self>) {
-        self.schedule_task(task, false);
+        self.schedule_task(
+            task,
+            false,
+            #[cfg(feature = "rt-custom-scheduler")]
+            crate::runtime::ScheduleKind::Wake,
+        );
     }
 
     fn hooks(&self) -> TaskHarnessScheduleHooks {
@@ -120,7 +125,12 @@ impl task::Schedule for Arc<Handle> {
     }
 
     fn yield_now(&self, task: Notified<Self>) {
-        self.schedule_task(task, true);
+        self.schedule_task(
+            task,
+            true,
+            #[cfg(feature = "rt-custom-scheduler")]
+            crate::runtime::ScheduleKind::Reschedule,
+        );
     }
 }
 

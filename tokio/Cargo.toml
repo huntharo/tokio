@@ -71,6 +71,8 @@ process = [
 # Includes basic task execution capabilities
 rt = []
 rt-multi-thread = ["rt"]
+# Opt-in scheduler interface, intentionally excluded from full.
+rt-custom-scheduler = ["rt-multi-thread"]
 signal = [
   "libc",
   "mio/os-poll",

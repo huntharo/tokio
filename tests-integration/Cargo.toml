@@ -30,7 +30,12 @@ name = "macros_select"
 name = "rt_yield"
 required-features = ["rt", "macros", "sync"]
 
+[[test]]
+name = "rt_custom_scheduler"
+required-features = ["rt-custom-scheduler"]
+
 [features]
+rt-custom-scheduler = ["tokio/rt-custom-scheduler", "tokio/full", "dep:tokio-util"]
 # For mem check
 rt-net = ["tokio/rt", "tokio/rt-multi-thread", "tokio/net"]
 # For test-process-signal
@@ -56,6 +61,7 @@ rt = ["tokio/rt"]
 rt-multi-thread = ["rt", "tokio/rt-multi-thread"]
 
 [dependencies]
+tokio-util = { version = "0.7.20", path = "../tokio-util", features = ["rt"], optional = true }
 tokio = { version = "1.0.0", path = "../tokio" }
 tokio-test = { version = "0.4", path = "../tokio-test", optional = true }
 doc-comment = "0.3.1"

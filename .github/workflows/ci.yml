@@ -1232,7 +1232,7 @@ jobs:
           tool: cargo-hack
 
       - name: Check tokio feature matrix for emscripten
-        run: cargo hack check -p tokio --each-feature --exclude-features full,process,signal,rt-multi-thread,io-uring,taskdump,schedule-latency --target wasm32-unknown-emscripten
+        run: cargo hack check -p tokio --each-feature --exclude-features full,process,signal,rt-multi-thread,rt-custom-scheduler,io-uring,taskdump,schedule-latency --target wasm32-unknown-emscripten
         working-directory: tokio
 
       - name: Test tokio for emscripten (JSPI)
@@ -1308,7 +1308,7 @@ jobs:
           toolchain: ${{ env.rust_nightly }}
       - uses: Swatinem/rust-cache@v2
       - name: Install cargo-fuzz
-        run: cargo install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
       - name: Check /tokio/
         run: cargo fuzz check --all-features
         working-directory: tokio

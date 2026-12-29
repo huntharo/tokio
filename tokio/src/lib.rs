@@ -322,15 +322,16 @@
 //! case. Below is a list of the available feature flags. You may also notice
 //! above each function, struct and trait there is listed one or more feature flags
 //! that are required for that item to be used. If you are new to Tokio it is
-//! recommended that you use the `full` feature flag which will enable all public APIs.
+//! recommended that you use the `full` feature flag which will enable most public APIs.
 //! Beware though that this will pull in many extra dependencies that you may not
 //! need.
 //!
-//! - `full`: Enables all features listed below except `parking_lot`, `test-util`,
+//! - `full`: Enables all features listed below except `parking_lot`, `test-util`, `rt-custom-scheduler`,
 //!   and unstable features.
 //! - `rt`: Enables `tokio::spawn`, the current-thread scheduler,
 //!   and non-scheduler utilities.
 //! - `rt-multi-thread`: Enables the heavier, multi-threaded, work-stealing scheduler.
+//! - `rt-custom-scheduler`: Enables per-runtime scheduling policies on multi-thread runtimes.
 //! - `io-util`: Enables the IO based `Ext` traits.
 //! - `io-std`: Enable `Stdout`, `Stdin` and `Stderr` types.
 //! - `net`: Enables `tokio::net` types such as `TcpStream`, `UnixStream` and

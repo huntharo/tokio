@@ -103,6 +103,14 @@ impl Parker {
         }
     }
 
+    /// The resource driver has its own thread in this runtime.
+    #[cfg(feature = "rt-custom-scheduler")]
+    pub(super) fn park_worker(&mut self, timeout: Option<Duration>) {
+        if timeout != Some(Duration::ZERO) {
+            self.inner.park_condvar(timeout);
+        }
+    }
+
     pub(crate) fn shutdown(&mut self, handle: &driver::Handle) {
         self.inner.shutdown(handle);
     }
