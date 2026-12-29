@@ -886,7 +886,12 @@ fn rejected_join_chain_has_bounded_stack() {
         peak: AtomicUsize,
     }
 
-    struct RejectWake(Ring, Arc<Probe>);
+    struct Fence {
+        remaining: usize,
+        ready: Option<mpsc::Sender<()>>,
+    }
+
+    struct RejectWake(Ring, Arc<Probe>, Mutex<Fence>);
     impl Scheduler for RejectWake {
         fn schedule(
             &self,
@@ -906,7 +911,19 @@ fn rejected_join_chain_has_bounded_stack() {
         }
 
         fn next_task(&self, worker: usize, workers: &WorkerSet<'_>) -> NextTask {
-            self.0.next_task(worker, workers)
+            // On the sole worker, the call after the final selection proves
+            // that every parent returned Pending with its join waker installed.
+            let mut fence = self.2.lock().unwrap();
+            if fence.remaining == 0 {
+                if let Some(ready) = fence.ready.take() {
+                    ready.send(()).unwrap();
+                }
+            }
+            let next = self.0.next_task(worker, workers);
+            if matches!(next, NextTask::Run(_)) {
+                fence.remaining -= 1;
+            }
+            next
         }
     }
 
@@ -920,9 +937,16 @@ fn rejected_join_chain_has_bounded_stack() {
     let mut peaks = Vec::new();
     for parents in [8, 16, 32] {
         let probe = Arc::new(Probe::default());
+        let (ready, pending) = mpsc::channel();
+        let fence = Mutex::new(Fence {
+            remaining: parents + 1,
+            ready: Some(ready),
+        });
         let rt = Builder::new_multi_thread()
             .worker_threads(1)
-            .build_with_scheduler(|n| RejectWake(Ring::new(n, Log::default()), probe.clone()))
+            .build_with_scheduler(|n| {
+                RejectWake(Ring::new(n, Log::default()), probe.clone(), fence)
+            })
             .unwrap();
         let drops: Vec<_> = (0..=parents)
             .map(|_| Arc::new(AtomicUsize::new(0)))
@@ -940,8 +964,7 @@ fn rejected_join_chain_has_bounded_stack() {
                 let _ = join.await;
             });
         }
-        // A FIFO fence proves every parent installed its join waker.
-        rt.block_on(rt.spawn(async {})).unwrap();
+        pending.recv_timeout(LIMIT).unwrap();
         assert_eq!(rt.metrics().num_alive_tasks(), parents + 1);
         probe.reject.store(true, SeqCst);
         abort.abort();

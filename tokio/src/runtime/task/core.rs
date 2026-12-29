@@ -201,7 +201,7 @@ unsafe impl Sync for Header {}
 /// Cold data is stored after the future. Data is considered cold if it is only
 /// used during creation or shutdown of the task.
 pub(super) struct Trailer {
-    /// Last worker selected by a custom scheduler, or usize::MAX before dispatch.
+    /// Last worker selected by a custom scheduler, or `usize::MAX` before dispatch.
     #[cfg(feature = "rt-custom-scheduler")]
     pub(super) last_worker: crate::loom::sync::atomic::AtomicUsize,
 

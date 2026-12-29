@@ -2194,7 +2194,7 @@ cfg_rt_multi_thread! {
         ///
         /// I/O and timers run on one additional thread when either is enabled.
         /// This does not reduce the configured blocking capacity. Worker-local
-        /// timers and current-thread builders return [InvalidInput](io::ErrorKind::InvalidInput).
+        /// timers and current-thread builders return [`InvalidInput`](io::ErrorKind::InvalidInput).
         /// Stock queue tuning does not apply. Task dumps may omit queued tasks.
         #[cfg(feature = "rt-custom-scheduler")]
         #[cfg_attr(docsrs, doc(cfg(feature = "rt-custom-scheduler")))]

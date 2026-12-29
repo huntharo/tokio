@@ -15,15 +15,15 @@ use std::time::Duration;
 /// A persistent queue and dispatch policy for one multi-thread runtime.
 ///
 /// Tokio calls [schedule](Self::schedule) concurrently from arbitrary threads.
-/// Publish each runnable exactly once, then [notify](WorkerSet::notify) a worker
+/// Publish each notification exactly once, then [notify](WorkerSet::notify) a worker
 /// that can take it. Omitting a notification is safe only if another check is
-/// guaranteed. Dropping a [Runnable] requests cancellation and can run
+/// guaranteed. Dropping a [`Runnable`] requests cancellation and can run
 /// user destructors. Drop outside locks. Tokio owns polling, cooperative
 /// budgets, wake coalescing, cancellation and task destruction.
 ///
-/// [next_task](Self::next_task) can select any queued task from this runtime,
+/// [`next_task`](Self::next_task) can select any queued task from this runtime,
 /// including one previously assigned to another worker. Worker indices are
-/// stable across blocking handoffs, OS threads are not. Give every ready task
+/// stable when blocking moves a worker to another OS thread. Give every ready task
 /// eventual service and keep callbacks short. Do not block, call back into
 /// Tokio under a queue lock, or panic. A panic in dispatch shuts down the pool.
 ///
@@ -76,7 +76,7 @@ use std::time::Duration;
 /// });
 /// ```
 pub trait Scheduler: Send + Sync + 'static {
-    /// Enqueues a native task. The source describes the scheduling context.
+    /// Queues a native task. The source describes the scheduling context.
     fn schedule(
         &self,
         task: Runnable,
@@ -98,7 +98,7 @@ pub trait Scheduler: Send + Sync + 'static {
 
 /// One move-only notification. Only the originating runtime can poll it.
 ///
-/// Dropping an undispatched notification requests cancellation. The
+/// Dropping a notification before dispatch requests cancellation. The
 /// outermost drop drains cancellations synchronously. Nested drops on the
 /// same thread enqueue cancellation and return before it runs. Never wait
 /// for a nested cancellation from a destructor or scheduler callback.
@@ -177,7 +177,7 @@ impl fmt::Debug for Runnable {
     }
 }
 
-/// Why Tokio is making the task runnable.
+/// Why Tokio is scheduling the task.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ScheduleKind {
@@ -188,7 +188,7 @@ pub enum ScheduleKind {
     /// One or more wakes during a poll, including a self-wake. The poller
     /// performs this reschedule. The original waking thread is unknown.
     Reschedule,
-    /// A deferred wake such as [yield_now](crate::task::yield_now).
+    /// A deferred wake such as [`yield_now`](crate::task::yield_now).
     Yield,
 }
 
