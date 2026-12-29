@@ -94,8 +94,11 @@ fn dependency_spawns_follow_the_runtime() {
         });
         let (joined, inside) = queue.join_next_with_id().await.unwrap().unwrap();
         assert_eq!(abort.id(), joined);
-        assert_eq!(joined, inside);
-        joined
+        // CI also type-checks tokio-util against a separate registry Tokio.
+        // Keep that crate's ID on its side of the dependency boundary. Match
+        // the native child ID directly against the policy events below.
+        assert_eq!(joined.to_string(), inside.to_string());
+        inside
     };
     let id = rt.block_on(spawn());
     stock.block_on(spawn());

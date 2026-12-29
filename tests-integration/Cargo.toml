@@ -61,7 +61,7 @@ rt = ["tokio/rt"]
 rt-multi-thread = ["rt", "tokio/rt-multi-thread"]
 
 [dependencies]
-tokio-util = { path = "../tokio-util", features = ["rt"], optional = true }
+tokio-util = { version = "0.7.20", path = "../tokio-util", features = ["rt"], optional = true }
 tokio = { version = "1.0.0", path = "../tokio" }
 tokio-test = { version = "0.4", path = "../tokio-test", optional = true }
 doc-comment = "0.3.1"
