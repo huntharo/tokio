@@ -34,6 +34,10 @@ required-features = ["rt", "macros", "sync"]
 name = "rt_custom_scheduler"
 required-features = ["rt-custom-scheduler"]
 
+[[test]]
+name = "rt_unslow"
+required-features = ["rt-custom-scheduler"]
+
 [features]
 rt-custom-scheduler = ["tokio/rt-custom-scheduler", "tokio/full", "dep:tokio-util"]
 # For mem check
