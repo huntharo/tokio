@@ -14,7 +14,7 @@ impl Handle {
     }
 
     /// Checks whether the driver has been shutdown.
-    pub(super) fn is_shutdown(&self) -> bool {
+    pub(in crate::runtime) fn is_shutdown(&self) -> bool {
         self.inner.is_shutdown()
     }
 

@@ -484,6 +484,14 @@ impl<S: 'static> Notified<S> {
     }
 
     #[cfg(feature = "rt-custom-scheduler")]
+    pub(crate) fn will_wake(&self, other: &std::task::Waker) -> bool
+    where
+        S: Schedule,
+    {
+        other.will_wake(&waker::waker_ref::<S>(&self.0.header_ptr()))
+    }
+
+    #[cfg(feature = "rt-custom-scheduler")]
     pub(crate) fn last_worker(&self) -> &crate::loom::sync::atomic::AtomicUsize {
         &self.0.raw.trailer().last_worker
     }

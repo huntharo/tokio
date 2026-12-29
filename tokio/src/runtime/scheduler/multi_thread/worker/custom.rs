@@ -2,12 +2,13 @@
 //! The handle must never own it strongly: queued tasks keep their handles alive.
 
 use super::{with_current, Context, Core, Handle, Notified, Parker, Unparker, Worker};
+use crate::loom::sync::atomic::AtomicUsize;
 use crate::runtime::context::Scoped;
 use crate::task::Id;
 use std::cell::RefCell;
 use std::fmt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
 use std::sync::{OnceLock, Weak};
 use std::time::Duration;
 
@@ -262,29 +263,84 @@ impl WorkerSet<'_> {
 pub(super) struct Custom {
     pub(super) scheduler: Weak<dyn Scheduler>,
     pub(super) closed: crate::loom::sync::atomic::AtomicBool,
-    pub(super) driver: Option<Unparker>,
+    pub(super) driver: Option<DedicatedDriver>,
     pub(super) driver_id: OnceLock<std::thread::ThreadId>,
 }
 
 impl Custom {
-    pub(super) fn close(&self, handle: &Handle) {
-        self.closed
-            .store(true, std::sync::atomic::Ordering::Release);
-        if let Some(driver) = &self.driver {
-            driver.unpark(&handle.driver);
-        }
+    pub(super) fn close(&self) {
+        self.closed.store(true, Release);
     }
 
     pub(super) fn is_closed(&self) -> bool {
-        self.closed.load(std::sync::atomic::Ordering::Acquire)
+        self.closed.load(Acquire)
+    }
+}
+
+// Pool closure stops new polls. Only the last core may request resource
+// shutdown, after every existing poll and OwnedTasks shutdown has finished.
+// The driver owns cleanup while running. If it never starts or unwinds,
+// ownership falls back to the last core. There is no join under a pool lock.
+pub(super) struct DedicatedDriver {
+    unpark: Unparker,
+    state: AtomicUsize,
+}
+
+const STARTING: usize = 0;
+const RUNNING: usize = 1;
+const FAILED: usize = 2;
+const WORKERS_DONE: usize = 3;
+
+impl DedicatedDriver {
+    pub(super) fn new(park: &Parker) -> Self {
+        Self {
+            unpark: park.unpark(),
+            state: AtomicUsize::new(STARTING),
+        }
     }
 
-    pub(super) fn run_driver(&self, mut park: Parker, handle: &Handle) {
-        let _ = self.driver_id.set(std::thread::current().id());
-        while !self.is_closed() {
-            park.park(&handle.driver);
+    fn start(&self) -> bool {
+        self.state
+            .compare_exchange(STARTING, RUNNING, AcqRel, Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn run(&self, mut park: Parker, handle: &Handle) {
+        if !self.start() {
+            // The last core already took responsibility before launch.
+            return;
+        }
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            while self.state.load(Acquire) == RUNNING {
+                park.park(&handle.driver);
+            }
+        }));
+        if result.is_err() {
+            // The blocking pool captures panics and the driver has no joiner.
+            // Stop scheduling, then hand cleanup back unless the workers have
+            // already exited. The parker's driver lock has unwound by now.
+            handle.close();
+            if self
+                .state
+                .compare_exchange(RUNNING, FAILED, AcqRel, Acquire)
+                .is_ok()
+            {
+                return;
+            }
         }
         park.shutdown(&handle.driver);
+    }
+
+    pub(super) fn workers_done(&self, park: &mut Parker, handle: &crate::runtime::driver::Handle) {
+        match self.state.swap(WORKERS_DONE, AcqRel) {
+            RUNNING => self.unpark.unpark(handle),
+            STARTING | FAILED => park.shutdown(handle),
+            // The final worker drains every core. Only the first owns
+            // the handoff, as the parkers all share one resource driver.
+            WORKERS_DONE => {}
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -302,7 +358,11 @@ impl Handle {
             let cx = cx.filter(|cx| self.ptr_eq(&cx.worker.handle))?;
             let mut core = cx.core.borrow_mut();
             core.as_mut()?.stats.inc_local_schedule_count();
-            if cx.yielding.get() && kind == ScheduleKind::Wake {
+            if kind == ScheduleKind::Wake
+                && cx
+                    .yielding
+                    .with(|waker| waker.is_some_and(|w| task.will_wake(w)))
+            {
                 kind = ScheduleKind::Yield;
             }
             Some(cx.worker.index)
@@ -396,4 +456,30 @@ impl Context {
         core.stats.start_processing_scheduled_tasks();
         core
     }
+}
+
+// Model a failed blocking-pool submission by never starting the dedicated
+// parker. A late start must lose to cleanup through the worker's parker.
+#[cfg(all(test, not(loom), feature = "time"))]
+#[test]
+fn last_core_shuts_down_unstarted_driver() {
+    use crate::runtime::{driver, TimerFlavor};
+
+    let (driver, handle) = driver::Driver::new(driver::Cfg {
+        enable_io: false,
+        enable_time: true,
+        enable_pause_time: false,
+        start_paused: false,
+        nevents: 1024,
+        nevents_busy: None,
+        timer_flavor: TimerFlavor::Traditional,
+    })
+    .unwrap();
+    let parker = Parker::new(driver);
+    let dedicated = DedicatedDriver::new(&parker);
+    let mut worker = parker.clone();
+    assert!(!handle.time().is_shutdown());
+    dedicated.workers_done(&mut worker, &handle);
+    assert!(handle.time().is_shutdown());
+    assert!(!dedicated.start());
 }

@@ -85,7 +85,7 @@ mod metrics;
 #[cfg(feature = "rt-custom-scheduler")]
 pub(crate) mod custom;
 #[cfg(feature = "rt-custom-scheduler")]
-use custom::{Custom, NextTask, ScheduleKind, Scheduler, WorkerState};
+use custom::{Custom, DedicatedDriver, NextTask, ScheduleKind, Scheduler, WorkerState};
 
 cfg_taskdump! {
     mod taskdump;
@@ -260,7 +260,7 @@ struct Remote {
 /// Thread-local context
 pub(crate) struct Context {
     #[cfg(feature = "rt-custom-scheduler")]
-    yielding: std::cell::Cell<bool>,
+    yielding: context::Scoped<Waker>,
     /// Worker
     worker: Arc<Worker>,
 
@@ -354,7 +354,7 @@ pub(super) fn create(
             custom: custom.as_ref().map(|scheduler| Custom {
                 scheduler: std::sync::Arc::downgrade(scheduler),
                 closed: crate::loom::sync::atomic::AtomicBool::new(false),
-                driver: dedicated.then(|| park.unpark()),
+                driver: dedicated.then(|| DedicatedDriver::new(&park)),
                 driver_id: std::sync::OnceLock::new(),
             }),
             remotes: remotes.into_boxed_slice(),
@@ -512,11 +512,7 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
 
         // Since deferred tasks don't stay on `core`, make sure to wake them
         // before blocking.
-        #[cfg(feature = "rt-custom-scheduler")]
-        cx.yielding.set(true);
-        cx.defer.wake();
-        #[cfg(feature = "rt-custom-scheduler")]
-        cx.yielding.set(false);
+        cx.wake_deferred();
 
         // Get the worker core. If none is set, then blocking is fine!
         let mut core = match cx.core.borrow_mut().take() {
@@ -592,12 +588,9 @@ impl Launch {
             let handle = self.0[0].handle.clone();
             let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
                 move || {
-                    handle
-                        .shared
-                        .custom
-                        .as_ref()
-                        .unwrap()
-                        .run_driver(park, &handle)
+                    let custom = handle.shared.custom.as_ref().unwrap();
+                    let _ = custom.driver_id.set(thread::current().id());
+                    custom.driver.as_ref().unwrap().run(park, &handle)
                 },
                 blocking::Mandatory::NonMandatory,
                 SpawnMeta::new_unnamed(size_of_val(&self.0[0].handle)),
@@ -642,7 +635,7 @@ fn run(worker: Arc<Worker>) {
         // Set the worker context.
         let cx = scheduler::Context::MultiThread(Context {
             #[cfg(feature = "rt-custom-scheduler")]
-            yielding: std::cell::Cell::new(false),
+            yielding: context::Scoped::new(),
             worker,
             core: RefCell::new(None),
             defer: Defer::new(),
@@ -993,15 +986,26 @@ impl Context {
         core
     }
 
+    fn wake_deferred(&self) {
+        #[cfg(feature = "rt-custom-scheduler")]
+        if self.worker.scheduler.is_some() {
+            // A wake may synchronously reject the task and wake its joiner.
+            // Only the deferred task itself is yielding.
+            self.defer.wake_with(|waker| {
+                self.yielding.set(&waker, || waker.wake_by_ref());
+            });
+            return;
+        }
+        self.defer.wake();
+    }
+
     fn park_yield(&self, core: Box<Core>) -> Box<Core> {
         #[cfg(feature = "rt-custom-scheduler")]
         if self.worker.scheduler.is_some() {
             // The resource driver progresses independently. Flush deferred
             // wakes with the core installed so they retain worker locality.
             *self.core.borrow_mut() = Some(core);
-            self.yielding.set(true);
-            self.defer.wake();
-            self.yielding.set(false);
+            self.wake_deferred();
             return self.core.borrow_mut().take().expect("core missing");
         }
         self.park_internal(core, Some(Duration::from_millis(0)))
@@ -1436,13 +1440,13 @@ impl Core {
         while self.next_local_task().is_some() {}
 
         #[cfg(feature = "rt-custom-scheduler")]
-        if handle
+        if let Some(driver) = handle
             .shared
             .custom
             .as_ref()
-            .is_some_and(|custom| custom.driver.is_some())
+            .and_then(|custom| custom.driver.as_ref())
         {
-            // The dedicated driver performs its own shutdown.
+            driver.workers_done(&mut park, &handle.driver);
             return;
         }
         park.shutdown(&handle.driver);
@@ -1585,7 +1589,7 @@ impl Handle {
         if self.shared.inject.close() {
             #[cfg(feature = "rt-custom-scheduler")]
             if let Some(custom) = &self.shared.custom {
-                custom.close(self);
+                custom.close();
             }
             self.notify_all();
         }
@@ -1656,7 +1660,11 @@ impl Handle {
 
         debug_assert!(self.shared.owned.is_empty());
 
-        for mut core in cores.drain(..) {
+        // Resource shutdown can wake arbitrary user code.
+        let finished = std::mem::take(&mut *cores);
+        drop(cores);
+
+        for mut core in finished {
             core.shutdown(self);
         }
 

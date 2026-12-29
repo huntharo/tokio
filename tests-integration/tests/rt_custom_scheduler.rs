@@ -953,3 +953,132 @@ fn rejected_join_chain_has_bounded_stack() {
     }
     assert_eq!(peaks, [2, 2, 2]);
 }
+
+#[test]
+fn rejecting_yield_does_not_reject_join_wake() {
+    struct RejectYield(Ring);
+    impl Scheduler for RejectYield {
+        fn schedule(
+            &self,
+            task: Runnable,
+            kind: ScheduleKind,
+            source: ScheduleSource,
+            workers: &WorkerSet<'_>,
+        ) {
+            if kind != ScheduleKind::Yield {
+                self.0.schedule(task, kind, source, workers);
+            }
+        }
+
+        fn next_task(&self, worker: usize, workers: &WorkerSet<'_>) -> NextTask {
+            self.0.next_task(worker, workers)
+        }
+    }
+
+    let log = Log::default();
+    let rt = Builder::new_multi_thread()
+        .worker_threads(1)
+        .build_with_scheduler(|n| RejectYield(Ring::new(n, log.clone())))
+        .unwrap();
+    let parent = rt.spawn(async {
+        tokio::spawn(task::yield_now())
+            .await
+            .unwrap_err()
+            .is_cancelled()
+    });
+    let id = parent.id();
+    assert!(rt.block_on(parent).unwrap());
+    assert!(log.lock().unwrap().contains(&Event::Submit(
+        id,
+        ScheduleKind::Wake,
+        ScheduleSource::Worker(0),
+        Some(0)
+    )));
+}
+
+#[cfg(all(tokio_unstable, panic = "unwind"))]
+#[test]
+fn custom_queue_metrics_validate_worker_even_after_shutdown() {
+    let rt = Builder::new_multi_thread()
+        .worker_threads(1)
+        .build_with_scheduler(|n| Ring::new(n, Log::default()))
+        .unwrap();
+    let metrics = rt.metrics();
+    let check = || {
+        assert_eq!(metrics.worker_local_queue_depth(0), 0);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics.worker_local_queue_depth(1)
+        }))
+        .is_err());
+    };
+    check();
+    drop(rt);
+    check();
+}
+
+// Register a waker with the actual resource driver, independent of any task.
+struct Signal(mpsc::Sender<()>);
+impl std::task::Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+fn timer_with_waker(
+    duration: Duration,
+    waker: std::task::Waker,
+) -> std::pin::Pin<Box<tokio::time::Sleep>> {
+    use std::future::Future;
+    let mut timer = Box::pin(tokio::time::sleep(duration));
+    let mut cx = std::task::Context::from_waker(&waker);
+    assert!(timer.as_mut().poll(&mut cx).is_pending());
+    timer
+}
+
+#[test]
+fn shutdown_keeps_driver_alive_through_last_poll() {
+    let rt = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build_with_scheduler(|n| Ring::new(n, Log::default()))
+        .unwrap();
+    let (started, running) = mpsc::channel();
+    let (wake, signal) = mpsc::channel();
+    let handle = rt.handle().clone();
+    let task = rt.spawn(async move {
+        started.send(()).unwrap();
+        // Stay in this poll until the driver processes the independent timer.
+        signal.recv_timeout(LIMIT).unwrap();
+        tokio::time::sleep(LIMIT).await;
+    });
+    running.recv_timeout(LIMIT).unwrap();
+    let _enter = handle.enter();
+    let _timer = timer_with_waker(Duration::from_millis(50), Arc::new(Signal(wake)).into());
+    rt.shutdown_background();
+    assert!(handle.block_on(task).unwrap_err().is_cancelled());
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn panicking_timer_waker_closes_scheduler_and_releases_other_timers() {
+    struct PanicOnWake;
+    impl std::task::Wake for PanicOnWake {
+        fn wake(self: Arc<Self>) {
+            panic!("driver waker failed");
+        }
+    }
+
+    let rt = Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_time()
+        .build_with_scheduler(|n| Ring::new(n, Log::default()))
+        .unwrap();
+    let _enter = rt.enter();
+    let waiting = rt.spawn(std::future::pending::<()>());
+    let (send, released) = mpsc::channel();
+    let _other = timer_with_waker(Duration::from_secs(3600), Arc::new(Signal(send)).into());
+    let _failing = timer_with_waker(Duration::from_millis(10), Arc::new(PanicOnWake).into());
+    released.recv_timeout(LIMIT).unwrap();
+    assert!(rt.block_on(waiting).unwrap_err().is_cancelled());
+    assert!(rt.block_on(rt.spawn(async {})).unwrap_err().is_cancelled());
+}
