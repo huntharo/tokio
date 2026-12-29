@@ -17,7 +17,7 @@ cfg_rt! {
     pub(crate) use runtime::{EnterRuntime, enter_runtime};
 
     mod scoped;
-    use scoped::Scoped;
+    pub(super) use scoped::Scoped;
 
     use crate::runtime::{scheduler, task::Id};
 

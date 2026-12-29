@@ -201,6 +201,10 @@ unsafe impl Sync for Header {}
 /// Cold data is stored after the future. Data is considered cold if it is only
 /// used during creation or shutdown of the task.
 pub(super) struct Trailer {
+    /// Last worker selected by a custom scheduler, or usize::MAX before dispatch.
+    #[cfg(feature = "rt-custom-scheduler")]
+    pub(super) last_worker: crate::loom::sync::atomic::AtomicUsize,
+
     /// Pointers for the linked list in the `OwnedTasks` that owns this task.
     pub(super) owned: linked_list::Pointers<Header>,
     /// Consumer task waiting on completion of this task.
@@ -559,6 +563,8 @@ impl Header {
 impl Trailer {
     fn new(hooks: TaskHarnessScheduleHooks) -> Self {
         Trailer {
+            #[cfg(feature = "rt-custom-scheduler")]
+            last_worker: crate::loom::sync::atomic::AtomicUsize::new(usize::MAX),
             waker: UnsafeCell::new(None),
             owned: linked_list::Pointers::new(),
             hooks,

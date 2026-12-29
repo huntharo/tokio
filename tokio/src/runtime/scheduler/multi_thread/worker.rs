@@ -82,6 +82,11 @@ use std::time::{Duration, Instant};
 
 mod metrics;
 
+#[cfg(feature = "rt-custom-scheduler")]
+pub(crate) mod custom;
+#[cfg(feature = "rt-custom-scheduler")]
+use custom::{Custom, NextTask, ScheduleKind, Scheduler, WorkerState};
+
 cfg_taskdump! {
     mod taskdump;
 }
@@ -102,6 +107,8 @@ use crate::runtime::scheduler::util;
 
 /// A scheduler worker
 pub(super) struct Worker {
+    #[cfg(feature = "rt-custom-scheduler")]
+    scheduler: Option<std::sync::Arc<dyn Scheduler>>,
     /// Reference to scheduler's handle
     handle: Arc<Handle>,
 
@@ -171,6 +178,8 @@ struct Core {
 
 /// State shared across all workers
 pub(crate) struct Shared {
+    #[cfg(feature = "rt-custom-scheduler")]
+    custom: Option<Custom>,
     /// Per-worker remote state. All other workers have access to this and is
     /// how they communicate between each other.
     remotes: Box<[Remote]>,
@@ -239,6 +248,8 @@ pub(crate) struct Synced {
 
 /// Used to communicate with a worker from other threads.
 struct Remote {
+    #[cfg(feature = "rt-custom-scheduler")]
+    status: crate::loom::sync::atomic::AtomicUsize,
     /// Steals tasks from this worker.
     pub(super) steal: queue::Steal<Arc<Handle>>,
 
@@ -248,6 +259,8 @@ struct Remote {
 
 /// Thread-local context
 pub(crate) struct Context {
+    #[cfg(feature = "rt-custom-scheduler")]
+    yielding: std::cell::Cell<bool>,
     /// Worker
     worker: Arc<Worker>,
 
@@ -260,7 +273,10 @@ pub(crate) struct Context {
 }
 
 /// Starts the workers
-pub(crate) struct Launch(Vec<Arc<Worker>>);
+pub(crate) struct Launch(
+    Vec<Arc<Worker>>,
+    #[cfg(feature = "rt-custom-scheduler")] Option<Parker>,
+);
 
 /// A notified task handle
 type Notified = task::Notified<Arc<Handle>>;
@@ -274,6 +290,10 @@ const MAX_LIFO_POLLS_PER_TICK: usize = 3;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn create(
     size: usize,
+    #[cfg(feature = "rt-custom-scheduler")] custom: Option<
+        std::sync::Arc<dyn crate::runtime::Scheduler>,
+    >,
+    #[cfg(feature = "rt-custom-scheduler")] dedicated: bool,
     park: Parker,
     driver_handle: driver::Handle,
     blocking_spawner: blocking::Spawner,
@@ -313,7 +333,12 @@ pub(super) fn create(
             rand: FastRand::from_seed(config.seed_generator.next_seed()),
         }));
 
-        remotes.push(Remote { steal, unpark });
+        remotes.push(Remote {
+            steal,
+            unpark,
+            #[cfg(feature = "rt-custom-scheduler")]
+            status: crate::loom::sync::atomic::AtomicUsize::new(WorkerState::Active as usize),
+        });
         worker_metrics.push(metrics);
     }
 
@@ -325,6 +350,13 @@ pub(super) fn create(
         name,
         task_hooks: TaskHooks::from_config(&config),
         shared: Shared {
+            #[cfg(feature = "rt-custom-scheduler")]
+            custom: custom.as_ref().map(|scheduler| Custom {
+                scheduler: std::sync::Arc::downgrade(scheduler),
+                closed: crate::loom::sync::atomic::AtomicBool::new(false),
+                driver: dedicated.then(|| park.unpark()),
+                driver_id: std::sync::OnceLock::new(),
+            }),
             remotes: remotes.into_boxed_slice(),
             inject: CachePadded::new(InjectQueue::new()),
             idle: CachePadded::new(idle),
@@ -350,10 +382,16 @@ pub(super) fn create(
         is_shutdown: AtomicBool::new(false),
     });
 
-    let mut launch = Launch(vec![]);
+    let mut launch = Launch(
+        vec![],
+        #[cfg(feature = "rt-custom-scheduler")]
+        dedicated.then_some(park),
+    );
 
     for (index, core) in cores.drain(..).enumerate() {
         launch.0.push(Arc::new(Worker {
+            #[cfg(feature = "rt-custom-scheduler")]
+            scheduler: custom.clone(),
             handle: handle.clone(),
             index,
             core: AtomicCell::new(Some(core)),
@@ -382,6 +420,10 @@ where
                         let core = cx.worker.core.take();
 
                         if core.is_some() {
+                            #[cfg(feature = "rt-custom-scheduler")]
+                            if cx.worker.scheduler.is_some() {
+                                cx.worker.set_state(WorkerState::Polling);
+                            }
                             cx.worker.handle.shared.worker_metrics[cx.worker.index]
                                 .set_thread_id(thread::current().id());
                         }
@@ -470,7 +512,11 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
 
         // Since deferred tasks don't stay on `core`, make sure to wake them
         // before blocking.
+        #[cfg(feature = "rt-custom-scheduler")]
+        cx.yielding.set(true);
         cx.defer.wake();
+        #[cfg(feature = "rt-custom-scheduler")]
+        cx.yielding.set(false);
 
         // Get the worker core. If none is set, then blocking is fine!
         let mut core = match cx.core.borrow_mut().take() {
@@ -497,6 +543,10 @@ fn maybe_move_runtime() -> Result<(bool, bool), &'static str> {
         // execution.
         //
         // First, move the core back into the worker's shared core slot.
+        #[cfg(feature = "rt-custom-scheduler")]
+        if cx.worker.scheduler.is_some() {
+            cx.worker.set_state(WorkerState::Blocking);
+        }
         cx.worker.core.set(core);
 
         // Next, clone the worker handle and send it to a new thread for
@@ -537,6 +587,24 @@ impl Launch {
             }
         }
 
+        #[cfg(feature = "rt-custom-scheduler")]
+        if let Some(park) = self.1 {
+            let handle = self.0[0].handle.clone();
+            let (_, result) = rt.inner.blocking_spawner().spawn_blocking_inner(
+                move || {
+                    handle
+                        .shared
+                        .custom
+                        .as_ref()
+                        .unwrap()
+                        .run_driver(park, &handle)
+                },
+                blocking::Mandatory::NonMandatory,
+                SpawnMeta::new_unnamed(size_of_val(&self.0[0].handle)),
+                &rt,
+            );
+            result.map_err(io::Error::from)?;
+        }
         Ok(())
     }
 }
@@ -573,6 +641,8 @@ fn run(worker: Arc<Worker>) {
     crate::runtime::context::enter_runtime(&handle, true, |_| {
         // Set the worker context.
         let cx = scheduler::Context::MultiThread(Context {
+            #[cfg(feature = "rt-custom-scheduler")]
+            yielding: std::cell::Cell::new(false),
             worker,
             core: RefCell::new(None),
             defer: Defer::new(),
@@ -613,6 +683,41 @@ impl Context {
 
             // Run maintenance, if needed
             core = self.maintenance(core);
+
+            #[cfg(feature = "rt-custom-scheduler")]
+            if let Some(scheduler) = &self.worker.scheduler {
+                self.worker.set_state(WorkerState::Active);
+                // A ready queue may never empty, and event_interval can be
+                // arbitrarily large. Observe close before each dispatch.
+                if core.is_shutdown
+                    || self
+                        .worker
+                        .handle
+                        .shared
+                        .custom
+                        .as_ref()
+                        .unwrap()
+                        .is_closed()
+                {
+                    break;
+                }
+                // The policy must see a yield before selecting again even
+                // with an arbitrarily large driver maintenance interval.
+                if !self.defer.is_empty() {
+                    core = self.park_yield(core);
+                }
+                match self.worker.select(&**scheduler) {
+                    NextTask::Run(task) => {
+                        self.worker.set_state(WorkerState::Polling);
+                        core = match self.run_task(task.into_notified(), core) {
+                            ControlFlow::Continue(core) => core,
+                            ControlFlow::Break(()) => return,
+                        };
+                    }
+                    NextTask::Park(timeout) => core = self.park_custom(core, timeout),
+                }
+                continue;
+            }
 
             // First, check work available to the current worker.
             if let Some(task) = core.next_task(&self.worker) {
@@ -661,6 +766,10 @@ impl Context {
             }
         }
 
+        #[cfg(feature = "rt-custom-scheduler")]
+        if self.worker.scheduler.is_some() {
+            self.worker.set_state(WorkerState::Shutdown);
+        }
         core.pre_shutdown(&self.worker);
         // Signal shutdown
         self.worker.handle.shutdown_core(core);
@@ -885,6 +994,16 @@ impl Context {
     }
 
     fn park_yield(&self, core: Box<Core>) -> Box<Core> {
+        #[cfg(feature = "rt-custom-scheduler")]
+        if self.worker.scheduler.is_some() {
+            // The resource driver progresses independently. Flush deferred
+            // wakes with the core installed so they retain worker locality.
+            *self.core.borrow_mut() = Some(core);
+            self.yielding.set(true);
+            self.defer.wake();
+            self.yielding.set(false);
+            return self.core.borrow_mut().take().expect("core missing");
+        }
         self.park_internal(core, Some(Duration::from_millis(0)))
     }
 
@@ -1316,6 +1435,16 @@ impl Core {
         // Drain the queue
         while self.next_local_task().is_some() {}
 
+        #[cfg(feature = "rt-custom-scheduler")]
+        if handle
+            .shared
+            .custom
+            .as_ref()
+            .is_some_and(|custom| custom.driver.is_some())
+        {
+            // The dedicated driver performs its own shutdown.
+            return;
+        }
         park.shutdown(&handle.driver);
     }
 
@@ -1339,11 +1468,22 @@ impl Worker {
 }
 
 impl Handle {
-    pub(super) fn schedule_task(&self, task: Notified, is_yield: bool) {
+    pub(super) fn schedule_task(
+        &self,
+        task: Notified,
+        is_yield: bool,
+        #[cfg(feature = "rt-custom-scheduler")] kind: ScheduleKind,
+    ) {
         if self.shared.schedule_latency_start.is_some() {
             task.set_scheduled_at(ScheduleLatencyInstant::new(
                 self.shared.schedule_latency_start,
             ));
+        }
+
+        #[cfg(feature = "rt-custom-scheduler")]
+        if let Some(custom) = &self.shared.custom {
+            self.submit(custom, task, kind);
+            return;
         }
 
         with_current(|maybe_cx| {
@@ -1367,7 +1507,12 @@ impl Handle {
     // Separated case to reduce LLVM codegen in `Handle::bind_new_task`.
     pub(super) fn schedule_option_task_without_yield(&self, task: Option<Notified>) {
         if let Some(task) = task {
-            self.schedule_task(task, false);
+            self.schedule_task(
+                task,
+                false,
+                #[cfg(feature = "rt-custom-scheduler")]
+                ScheduleKind::Spawn,
+            );
         }
     }
 
@@ -1438,6 +1583,10 @@ impl Handle {
 
     pub(super) fn close(&self) {
         if self.shared.inject.close() {
+            #[cfg(feature = "rt-custom-scheduler")]
+            if let Some(custom) = &self.shared.custom {
+                custom.close(self);
+            }
             self.notify_all();
         }
     }
