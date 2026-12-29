@@ -100,6 +100,23 @@ copies can still fail when a dependency tries to spawn.
   A 1 ms lease limits reversal. A stalled donor can send again after
   500 µs and a drained or progressing receiver can accept further rescues.
 
+A rescue can split a communicating pair. When the sender is otherwise
+empty, a wake can bring its peer back after eight reciprocal parked
+replies with at least 500 µs of accumulated queue delay and an expired
+lease. A change of peer, owner or transfer invalidates the observation.
+
+A poll filling an empty owner with at least 32 siblings can trigger a
+two-turn service sample. If those turns take under 16 µs, the owner
+includes another two. A sample below 2 µs keeps work local. An ordinary
+sample can release blocks of 64 from a group of at least 128. A sample
+of at least 16 µs can invite up to seven idle helpers to take pairs.
+Invitations apply only to the original FIFO prefix for up to 16 ms.
+A producer exceeding 64 tasks per participant, up to eight participants,
+can release whole blocks before its poll returns. The policy samples
+each group independently and uses fixed-size blocks. It does not predict
+the next group's service from prior polls. Pressure and stall rescue can
+still intervene between samples.
+
 Timing values are scheduling heuristics. Tokio owns polling, wake
 coalescing, `block_in_place` core handoff, resource driving and shutdown.
 As with other custom policies, enabling resources uses a separate Tokio

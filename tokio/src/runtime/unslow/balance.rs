@@ -30,6 +30,7 @@ struct Scan {
 #[derive(Default)]
 struct Observation {
     turn: usize,
+    parks: usize,
     driver: usize,
     since: Option<Instant>,
     oldest: Option<(crate::task::Id, Instant)>,
@@ -43,7 +44,7 @@ enum Reason {
 }
 
 pub(super) struct Movement {
-    at: Instant,
+    pub(super) at: Instant,
     received: bool,
 }
 
@@ -110,7 +111,12 @@ impl Watch {
 impl Observation {
     fn sample(&mut self, lane: &Lane, now: Instant, pending: bool) -> (bool, bool, bool) {
         let advanced = self.turn != lane.turns;
-        if (lane.idle && !pending) || advanced || self.driver != lane.driver {
+        if (lane.idle && !pending)
+            || advanced
+            || self.driver != lane.driver
+            || self.parks != lane.parks
+        {
+            self.parks = lane.parks;
             self.since = None;
             self.turn = lane.turns;
             self.driver = lane.driver;
@@ -136,6 +142,27 @@ impl Observation {
 }
 
 impl Lane {
+    pub(super) fn can_offer(&self, now: Instant) -> bool {
+        self.movement
+            .as_ref()
+            .is_none_or(|m| !m.received || now.saturating_duration_since(m.at) >= LEASE)
+    }
+
+    pub(super) fn can_accept(&self, now: Instant) -> bool {
+        self.movement
+            .as_ref()
+            .is_none_or(|m| m.receiving(now, true))
+    }
+
+    pub(super) fn record_move(&mut self, at: Instant, received: bool) {
+        self.movement = Some(Movement { at, received });
+    }
+
+    fn handoff(&mut self, spare: usize) {
+        self.moved();
+        self.driver = spare;
+    }
+
     // Preserve the hot task on a pressure split. When the current poll
     // is stalled even the hot singleton must be eligible for rescue.
     pub(super) fn transfer(&mut self, target: &mut Lane, rescue: bool, now: Instant) {
@@ -156,14 +183,10 @@ impl Lane {
             let Some(task) = item else { break };
             target.ready.fifo.push_back(task);
         }
-        self.movement = Some(Movement {
-            at: now,
-            received: false,
-        });
-        target.movement = Some(Movement {
-            at: now,
-            received: true,
-        });
+        self.moved();
+        target.moved();
+        self.record_move(now, false);
+        target.record_move(now, true);
     }
 }
 
@@ -230,7 +253,7 @@ impl Unslow {
                 // even if no primary has returned to selection.
                 if stalled {
                     if let Some(spare) = self.spare(id, &lane, workers) {
-                        lane.driver = spare;
+                        lane.handoff(spare);
                         self.activate(id, &mut lane, wake);
                         continue;
                     }
@@ -262,7 +285,7 @@ impl Unslow {
             if reason == Reason::Stall {
                 if let Some(spare) = self.spare(id, &lane, workers) {
                     if lane.ready.len() > 0 || self.board.len() > 0 {
-                        lane.driver = spare;
+                        lane.handoff(spare);
                         wake.push(spare);
                     } else if allowed(true) {
                         fallback.push((id, Some(lane.turns)));
@@ -328,7 +351,7 @@ impl Unslow {
                     let Some(spare) = self.spare(dst, &target, workers) else {
                         continue;
                     };
-                    target.driver = spare;
+                    target.handoff(spare);
                     wake.push(spare);
                 }
                 src.transfer(&mut target, rescue, now);

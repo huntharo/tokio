@@ -366,6 +366,17 @@ impl Board {
         }
     }
 
+    pub(super) fn candidates(&self, out: &mut [usize]) -> usize {
+        let Ok(queue) = self.queue.try_lock() else {
+            return 0;
+        };
+        let count = out.len().min(queue.idle.len());
+        for (slot, &(id, _)) in out.iter_mut().zip(queue.idle.iter().rev()) {
+            *slot = id;
+        }
+        count
+    }
+
     pub(super) fn leave(&self, id: usize) {
         let mut q = self.enter(false);
         q.clear(id);

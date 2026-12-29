@@ -638,3 +638,86 @@ fn long_lived_roots_reach_every_owner() {
         "{roots:?}"
     );
 }
+
+#[test]
+fn displaced_pair_reunites_after_eight_parked_replies() {
+    // At each rendezvous one task is parked while the other sends.
+    // Only the first reply needs a long wait to cover the time threshold.
+    type Rendezvous = (mpsc::Sender<()>, Option<mpsc::Receiver<()>>);
+    thread_local! {
+        static PARK: std::cell::RefCell<Option<Rendezvous>> = const { std::cell::RefCell::new(None) };
+    }
+    let rt = Builder::new_multi_thread()
+        .worker_threads(2)
+        .on_thread_park(|| {
+            if let Some((signal, wait)) = PARK.take() {
+                let _ = signal.send(());
+                if let Some(wait) = wait {
+                    let _ = wait.recv_timeout(LIMIT);
+                }
+            }
+        })
+        .build_with_scheduler(|n| Unslow::new(n, n))
+        .unwrap();
+    let parent = rt.spawn(async {
+        let home = here();
+        let (started, waiting) = mpsc::channel();
+        let (requests, mut incoming) =
+            tokio::sync::mpsc::unbounded_channel::<(mpsc::Receiver<()>, mpsc::Sender<()>)>();
+        let (replies, mut responses) = tokio::sync::mpsc::unbounded_channel();
+        let partner = tokio::spawn(async move {
+            assert_ne!(here(), home);
+            PARK.set(Some((started, None)));
+            for round in 0..8 {
+                let (parked, reply) = incoming.recv().await.unwrap();
+                parked.recv_timeout(LIMIT).unwrap();
+                replies.send(()).unwrap();
+                if round == 0 {
+                    // Both workers are held. No sampling or task execution
+                    // can occur in this interval.
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                PARK.set(Some((reply, None)));
+            }
+            incoming.recv().await.unwrap();
+            here()
+        });
+        waiting.recv_timeout(LIMIT).unwrap();
+        for _ in 0..8 {
+            let (signal, parked) = mpsc::channel();
+            let (release, gate) = mpsc::channel();
+            PARK.set(Some((signal, Some(gate))));
+            requests.send((parked, release)).unwrap();
+            responses.recv().await.unwrap();
+            assert_eq!(here(), home);
+        }
+        let (_, parked) = mpsc::channel();
+        let (release, _) = mpsc::channel();
+        requests.send((parked, release)).unwrap();
+        assert_eq!(partner.await.unwrap(), home);
+    });
+    rt.block_on(parent).unwrap();
+}
+
+#[test]
+fn wide_producer_can_export_before_returning() {
+    let rt = runtime(2, 2);
+    let (ready, parked) = mpsc::channel();
+    let (start, hold) = mpsc::channel();
+    let root = rt.spawn(async move {
+        let home = here();
+        ready.send(()).unwrap();
+        hold.recv_timeout(LIMIT).unwrap();
+        let (done, progress) = mpsc::channel();
+        for _ in 0..129 {
+            let done = done.clone();
+            tokio::spawn(async move {
+                let _ = done.send(here());
+            });
+        }
+        assert_ne!(progress.recv_timeout(LIMIT).unwrap(), home);
+    });
+    parked.recv_timeout(LIMIT).unwrap();
+    start.send(()).unwrap();
+    rt.block_on(root).unwrap();
+}

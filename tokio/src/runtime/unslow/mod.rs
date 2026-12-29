@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 mod balance;
 mod board;
+mod peer;
+mod siblings;
 
 use balance::Watch;
 use board::Board;
@@ -114,8 +116,12 @@ struct Lane {
     idle: bool,
     ready: Ready,
     turns: usize,
+    parks: usize,
     batch: Option<(Instant, usize)>,
     movement: Option<balance::Movement>,
+    current: Option<crate::task::Id>,
+    exchange: Option<peer::Exchange>,
+    siblings: siblings::Siblings,
 }
 
 #[derive(Default)]
@@ -202,8 +208,12 @@ impl Unslow {
                         idle: false,
                         ready: Ready::default(),
                         turns: 0,
+                        parks: 0,
                         batch: None,
                         movement: None,
+                        current: None,
+                        exchange: None,
+                        siblings: siblings::Siblings::default(),
                     }))
                 })
                 .collect(),
@@ -260,6 +270,17 @@ impl Scheduler for Unslow {
             ScheduleSource::Worker(w) => Some(self.owner(w)),
             _ => None,
         };
+        let task = match (kind, source, home) {
+            (ScheduleKind::Wake, ScheduleSource::Worker(w), Some(other))
+                if self.owner(w) != other =>
+            {
+                match self.rejoin(w, other, task) {
+                    Ok(()) => return,
+                    Err(task) => task,
+                }
+            }
+            _ => task,
+        };
         let outside = self.immediate && local.is_none() && !task.is_cancelled();
         let target = home
             .or(local)
@@ -269,10 +290,17 @@ impl Scheduler for Unslow {
             if !outside || !driver || self.board.first(id) {
                 let mut lane = self.lanes[id].lock().unwrap();
                 if !outside || (lane.idle && workers.state(lane.driver) != WorkerState::Callback) {
+                    lane.reply(local, &task, kind);
                     if local.is_none() && kind == ScheduleKind::Spawn {
                         lane.ready.fifo.push_back(task);
                     } else {
                         lane.ready.push(task, kind, self.immediate);
+                    }
+                    if self.immediate
+                        && kind == ScheduleKind::Spawn
+                        && source == ScheduleSource::Worker(lane.driver)
+                    {
+                        self.child(id, &mut lane, workers, &mut wake);
                     }
                     self.activate(id, &mut lane, &mut wake);
                     drop(lane);
@@ -299,13 +327,25 @@ impl Scheduler for Unslow {
         lane.busy[worker / n] = false;
         let mut task = None;
         if lane.driver == worker {
+            let was_idle = lane.idle;
+            if self.immediate {
+                self.siblings(id, &mut lane, workers, &mut wake);
+            }
             if !self.immediate {
                 lane.idle = lane.ready.len() == 0;
             } else if lane.idle || lane.ready.len() == 0 || (self.board.len() != 0 && lane.due()) {
                 self.board.visit(id, &mut lane, workers, &mut wake);
             }
+            if lane.idle && !was_idle {
+                lane.parks = lane.parks.wrapping_add(1);
+            }
+            let before = lane.ready.fifo.len();
             task = lane.ready.pop();
-            if task.is_some() {
+            if let Some(selected) = &task {
+                if before != lane.ready.fifo.len() {
+                    lane.consumed();
+                }
+                lane.selected(selected.id());
                 lane.busy[worker / n] = true;
                 lane.turns = lane.turns.wrapping_add(1);
                 count.store(turns.wrapping_add(1), Relaxed);
